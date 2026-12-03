@@ -35,17 +35,26 @@ const $ = (s) => document.querySelector(s),
     pendingNotificationChat: null,
   };
 const BASE_PAGE_TITLE = document.title || "WhatsApp Panel";
-const BASE_FAVICON_URL = "/favicon.svg?v=20261204-notifications";
+const faviconLinks = [...document.querySelectorAll('link[rel~="icon"]')].map(
+  (link) => ({
+    link,
+    href: link.getAttribute("href"),
+    type: link.getAttribute("type"),
+  }),
+);
 function show(id, on) {
   $(id).classList.toggle("hidden", !on);
 }
 function updateUnreadFavicon() {
-  const icon = $("#app-favicon");
-  if (!icon) return;
   const count = state.titleUnreadCount;
   if (!count || state.titleShowingMessage) {
-    if (icon.getAttribute("href") !== BASE_FAVICON_URL)
-      icon.setAttribute("href", BASE_FAVICON_URL);
+    for (const { link, href, type } of faviconLinks) {
+      if (href === null) link.removeAttribute("href");
+      else if (link.getAttribute("href") !== href)
+        link.setAttribute("href", href);
+      if (type) link.setAttribute("type", type);
+      else link.removeAttribute("type");
+    }
     return;
   }
   if (state.titleFaviconCount !== count) {
@@ -61,8 +70,11 @@ function updateUnreadFavicon() {
     state.titleFaviconDataUrl =
       "data:image/svg+xml;charset=utf-8," + encodeURIComponent(svg);
   }
-  if (icon.getAttribute("href") !== state.titleFaviconDataUrl)
-    icon.setAttribute("href", state.titleFaviconDataUrl);
+  for (const { link } of faviconLinks) {
+    if (link.getAttribute("href") !== state.titleFaviconDataUrl)
+      link.setAttribute("href", state.titleFaviconDataUrl);
+    link.setAttribute("type", "image/svg+xml");
+  }
 }
 function setUnreadTitle(count) {
   count = Math.max(0, Math.floor(Number(count) || 0));
