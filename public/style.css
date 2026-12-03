@@ -190,6 +190,54 @@ body {
   align-items: center;
   gap: 12px;
 }
+.notification-controls {
+  position: relative;
+  display: flex;
+  align-items: center;
+}
+.push-menu {
+  position: absolute;
+  z-index: 40;
+  top: calc(100% + 10px);
+  right: 0;
+  width: min(280px, calc(100vw - 24px));
+  padding: 16px;
+  border: 1px solid var(--theme-border);
+  border-radius: 12px;
+  color: var(--theme-text);
+  background: var(--theme-surface);
+  box-shadow: 0 12px 36px var(--theme-shadow);
+}
+.push-menu strong {
+  display: block;
+  margin-bottom: 7px;
+}
+.push-menu p {
+  margin: 0 0 12px;
+  color: var(--theme-muted);
+  line-height: 1.45;
+}
+.push-menu button {
+  display: block;
+  width: 100%;
+  padding: 9px 10px;
+  border: 0;
+  border-radius: 7px;
+  color: var(--theme-text);
+  background: var(--theme-surface-muted);
+  text-align: left;
+  cursor: pointer;
+}
+.push-menu button + button {
+  margin-top: 7px;
+}
+.push-menu button:hover:not(:disabled) {
+  background: var(--theme-accent-soft);
+}
+.push-menu button:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
 .toolbar select {
   max-width: 220px;
   border: 1px solid #ffffff55;

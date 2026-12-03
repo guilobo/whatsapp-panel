@@ -391,6 +391,45 @@ app.delete("/api/push/subscription", auth, async (q, r, n) => {
     n(e);
   }
 });
+app.post("/api/push/test", auth, async (q, r, n) => {
+  try {
+    await loadVapidConfig();
+    const subscriptions = await pool.query(
+      "select endpoint_hash,subscription_enc from push_subscriptions where admin_id=$1",
+      [q.user.aid],
+    );
+    if (!subscriptions.rowCount)
+      return r.status(409).json({ error: "push_subscription_missing" });
+    let delivered = 0;
+    await Promise.all(
+      subscriptions.rows.map(async (row) => {
+        try {
+          await webpush.sendNotification(
+            JSON.parse(open(row.subscription_enc).toString()),
+            JSON.stringify({
+              title: "WhatsApp Panel",
+              body: "Desktop notifications are working.",
+              tag: "test-" + Date.now(),
+            }),
+            { TTL: 60, urgency: "high" },
+          );
+          delivered++;
+        } catch (error) {
+          if ([404, 410].includes(Number(error.statusCode)))
+            await pool.query(
+              "delete from push_subscriptions where endpoint_hash=$1",
+              [row.endpoint_hash],
+            );
+        }
+      }),
+    );
+    if (!delivered)
+      return r.status(502).json({ error: "push_delivery_failed" });
+    r.json({ ok: true });
+  } catch (e) {
+    n(e);
+  }
+});
 app.post("/api/logout", auth, async (q, r) => {
   await pool.query("delete from sessions where token_hash=$1", [
     hash(cookie(q)),

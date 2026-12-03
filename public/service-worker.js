@@ -30,7 +30,6 @@ self.addEventListener("push", (event) => {
       );
       if (visible) {
         visible.postMessage({ type: "push-update", unreadCount: count });
-        return;
       }
 
       await self.registration.showNotification(data.title || "WhatsApp Panel", {

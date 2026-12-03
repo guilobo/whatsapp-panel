@@ -214,8 +214,9 @@ The repository includes a deployment flow for an existing Evolution Go installat
 ### Windows desktop notifications
 
 1. Open the HTTPS panel in Microsoft Edge and install it from **Settings and more → Apps → Install this site as an app**.
-2. Pin the installed app to the taskbar, open it, sign in, and select the bell button to allow notifications.
-3. Keep Windows notifications enabled for Microsoft Edge. New messages display the sender and a short message preview; the app icon badge reflects unread messages when the browser and Windows support it.
+2. Pin the installed app to the taskbar, open it, sign in, and select the bell button to allow notifications. Enabling notifications sends a test alert; when they are already enabled, the bell opens options to send another test or turn them off.
+3. Keep Windows notifications enabled for the installed app or Microsoft Edge. New messages display the sender and a short message preview; the app icon badge reflects unread messages when the browser and Windows support it.
+4. If an older taskbar shortcut still shows a globe, remove that shortcut and pin the installed app again so Windows reads the current manifest and favicon icons.
 
 The app creates its VAPID key pair on first startup and stores the private key encrypted in PostgreSQL. The key remains stable across container restarts. Browser permission is required for push delivery; the existing tab title/favicon count continues to work independently.
 

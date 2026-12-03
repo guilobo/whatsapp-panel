@@ -7,21 +7,30 @@
     <meta name="apple-mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-status-bar-style" content="default" />
     <title>WhatsApp Panel</title>
-    <link rel="manifest" href="/manifest.webmanifest?v=20261203-pwa" />
-    <link rel="apple-touch-icon" href="/pwa-192.png?v=20261203-pwa" />
+    <link
+      rel="manifest"
+      href="/manifest.webmanifest?v=20261204-notifications"
+    />
+    <link rel="shortcut icon" href="/favicon.ico?v=20261204-notifications" />
+    <link
+      rel="icon"
+      type="image/x-icon"
+      href="/favicon.ico?v=20261204-notifications"
+    />
+    <link rel="apple-touch-icon" href="/pwa-192.png?v=20261204-notifications" />
     <link
       id="app-favicon"
       rel="icon"
       type="image/svg+xml"
-      href="/favicon.svg?v=20261203-status-icon"
+      href="/favicon.svg?v=20261204-notifications"
     />
     <link
       rel="icon"
       type="image/png"
       sizes="192x192"
-      href="/pwa-192.png?v=20261203-status-icon"
+      href="/pwa-192.png?v=20261204-notifications"
     />
-    <link rel="stylesheet" href="/style.css?v=20261203-status-notifications-2" />
+    <link rel="stylesheet" href="/style.css?v=20261204-notifications" />
   </head>
   <body>
     <div id="login" class="auth-wrap hidden">
@@ -105,15 +114,33 @@
           ><span class="panel-tag">PANEL</span>
         </div>
         <div class="toolbar">
-          <button
-            id="push-toggle"
-            class="icon-btn"
-            type="button"
-            aria-label="Enable desktop notifications"
-            title="Enable desktop notifications"
-          >
-            ♧
-          </button>
+          <div id="push-controls" class="notification-controls">
+            <button
+              id="push-toggle"
+              class="icon-btn"
+              type="button"
+              aria-label="Enable desktop notifications"
+              aria-expanded="false"
+              aria-controls="push-menu"
+              title="Enable desktop notifications"
+            >
+              🔕
+            </button>
+            <section
+              id="push-menu"
+              class="push-menu hidden"
+              aria-label="Desktop notifications"
+            >
+              <strong>Desktop notifications</strong>
+              <p id="push-status">Notifications are off.</p>
+              <button id="push-test" type="button">
+                Send a test notification
+              </button>
+              <button id="push-disable" type="button">
+                Turn off notifications
+              </button>
+            </section>
+          </div>
           <button
             id="theme-toggle"
             class="icon-btn theme-toggle"
@@ -431,6 +458,6 @@
       <img id="image-viewer-image" alt="" />
     </dialog>
     <div id="toast" role="status" class="toast"></div>
-    <script src="/app.js?v=20261203-notifications-2" defer></script>
+    <script src="/app.js?v=20261204-notifications" defer></script>
   </body>
 </html>

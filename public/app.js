@@ -35,7 +35,7 @@ const $ = (s) => document.querySelector(s),
     pendingNotificationChat: null,
   };
 const BASE_PAGE_TITLE = document.title || "WhatsApp Panel";
-const BASE_FAVICON_URL = "/favicon.svg?v=20261203-status-icon";
+const BASE_FAVICON_URL = "/favicon.svg?v=20261204-notifications";
 function show(id, on) {
   $(id).classList.toggle("hidden", !on);
 }
@@ -254,7 +254,9 @@ async function enterPanel() {
   await refreshInstances();
   listen();
   startSessionHeartbeat();
-  configurePushButton().catch(() => {});
+  configurePushButton().catch((error) => {
+    toast("Could not load notification settings: " + error.message);
+  });
   await openChatFromNotificationUrl();
   if (state.pendingNotificationChat) {
     const pendingChat = state.pendingNotificationChat;
@@ -303,6 +305,7 @@ async function configurePushButton() {
   ) {
     button.disabled = true;
     button.title = "Push notifications are not supported by this browser";
+    $("#push-status").textContent = button.title;
     return;
   }
   state.pushRegistration = await navigator.serviceWorker.register(
@@ -316,12 +319,23 @@ async function configurePushButton() {
       method: "POST",
       body: JSON.stringify({ subscription: subscription.toJSON() }),
     });
-  button.disabled = Notification.permission === "denied" && !subscription;
-  button.textContent = subscription ? "🔔" : "🔕";
-  button.title = subscription
-    ? "Disable desktop notifications"
+  const enabled = Boolean(
+    subscription && Notification.permission === "granted",
+  );
+  button.disabled = false;
+  button.textContent = enabled ? "🔔" : "🔕";
+  button.title = enabled
+    ? "Desktop notifications are on. Click to test or manage them."
     : "Enable desktop notifications";
   button.setAttribute("aria-label", button.title);
+  button.setAttribute("aria-pressed", String(enabled));
+  $("#push-status").textContent = enabled
+    ? "Notifications are on for this browser."
+    : Notification.permission === "denied"
+      ? "Notifications are blocked. Allow them in this site's browser settings."
+      : "Notifications are off.";
+  $("#push-test").disabled = !enabled;
+  $("#push-disable").disabled = !subscription;
 }
 async function togglePushNotifications() {
   const button = $("#push-toggle");
@@ -334,33 +348,69 @@ async function togglePushNotifications() {
     const manager = state.pushRegistration.pushManager,
       current = await manager.getSubscription();
     if (current) {
-      await api("/api/push/subscription", {
-        method: "DELETE",
-        body: JSON.stringify({ endpoint: current.endpoint }),
-      });
-      await current.unsubscribe();
-      toast("Desktop notifications disabled.");
-    } else {
-      const permission = await Notification.requestPermission();
-      if (permission !== "granted")
-        throw new Error(
-          "Allow notifications in your browser settings to enable desktop alerts.",
-        );
-      const { publicKey } = await api("/api/push/public-key"),
-        subscription = await manager.subscribe({
-          userVisibleOnly: true,
-          applicationServerKey: decodePushKey(publicKey),
-        });
-      await api("/api/push/subscription", {
-        method: "POST",
-        body: JSON.stringify({ subscription: subscription.toJSON() }),
-      });
-      toast("Desktop notifications enabled.");
+      await configurePushButton();
+      const menu = $("#push-menu"),
+        open = menu.classList.contains("hidden");
+      menu.classList.toggle("hidden", !open);
+      button.setAttribute("aria-expanded", String(open));
+      return;
     }
+    const permission = await Notification.requestPermission();
+    if (permission !== "granted")
+      throw new Error(
+        "Allow notifications for this site in your browser settings, then try again.",
+      );
+    const { publicKey } = await api("/api/push/public-key"),
+      subscription = await manager.subscribe({
+        userVisibleOnly: true,
+        applicationServerKey: decodePushKey(publicKey),
+      });
+    await api("/api/push/subscription", {
+      method: "POST",
+      body: JSON.stringify({ subscription: subscription.toJSON() }),
+    });
     await configurePushButton();
+    toast("Desktop notifications enabled.");
+    await sendPushTest();
   } catch (error) {
     if (button) button.title = error.message;
     toast(error.message || "Could not configure desktop notifications.");
+  }
+}
+async function sendPushTest() {
+  const button = $("#push-test");
+  if (button) button.disabled = true;
+  try {
+    await api("/api/push/test", { method: "POST", body: "{}" });
+    toast("Test alert sent. Check your Windows notifications.");
+  } catch (error) {
+    const message =
+      error.message === "push_subscription_missing"
+        ? "Notifications are not registered in the panel yet. Turn them off and on again."
+        : error.message === "push_delivery_failed"
+          ? "The browser did not accept the test alert. Check Windows and site notification settings."
+          : error.message || "Could not send a test notification.";
+    toast(message);
+  } finally {
+    if (button) button.disabled = false;
+  }
+}
+async function disablePushNotifications() {
+  const registration = state.pushRegistration,
+    subscription = await registration?.pushManager?.getSubscription();
+  if (!subscription) return;
+  try {
+    await api("/api/push/subscription", {
+      method: "DELETE",
+      body: JSON.stringify({ endpoint: subscription.endpoint }),
+    });
+    await subscription.unsubscribe();
+    $("#push-menu").classList.add("hidden");
+    $("#push-toggle").setAttribute("aria-expanded", "false");
+    await configurePushButton();
+    toast("Desktop notifications disabled.");
+  } catch (error) {
+    toast(error.message || "Could not disable desktop notifications.");
   }
 }
 async function unregisterPushSubscription() {
@@ -1975,6 +2025,23 @@ document.addEventListener("DOMContentLoaded", async () => {
     }
   });
   $("#push-toggle").addEventListener("click", togglePushNotifications);
+  $("#push-test").addEventListener("click", sendPushTest);
+  $("#push-disable").addEventListener("click", disablePushNotifications);
+  document.addEventListener("click", (event) => {
+    if (!event.target.closest("#push-controls")) {
+      $("#push-menu").classList.add("hidden");
+      $("#push-toggle").setAttribute("aria-expanded", "false");
+    }
+  });
+  document.addEventListener("keydown", (event) => {
+    if (
+      event.key === "Escape" &&
+      !$("#push-menu").classList.contains("hidden")
+    ) {
+      $("#push-menu").classList.add("hidden");
+      $("#push-toggle").setAttribute("aria-expanded", "false");
+    }
+  });
   $("#connect-btn").addEventListener("click", reconnect);
   $("#forward-form").addEventListener("submit", forward);
   $("#logout").addEventListener("click", async () => {
