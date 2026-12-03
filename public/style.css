@@ -222,6 +222,24 @@ body {
 .state.offline i {
   background: #fa7474;
 }
+.message-status {
+  display: inline-block;
+  margin-left: 3px;
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: -2px;
+  color: #80949a;
+  vertical-align: 1px;
+}
+.message-status.status-read {
+  color: #53bdeb;
+}
+:root[data-theme="dark"] .message-status {
+  color: #a9c0c2;
+}
+:root[data-theme="dark"] .message-status.status-read {
+  color: #53bdeb;
+}
 .icon-btn,
 .avatar {
   border: 0;

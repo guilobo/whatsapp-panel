@@ -21,6 +21,8 @@
 - Connect and manage one or more WhatsApp instances through Evolution Go.
 - Read and send messages in one-to-one chats and groups.
 - Receive updates through Evolution Go webhooks and stream them to open browsers in real time.
+- Track sent, delivered, and read marks for outgoing messages, including group receipts.
+- Install the panel as a Windows PWA and receive push notifications with sender and message preview.
 - Reply to a specific message, react with emoji, forward messages, and share files.
 - Send a formatted Telegram alert for every newly received WhatsApp message, including its media when available.
 - Browse contact details, phone numbers, avatars, group names, and available participant information.
@@ -29,17 +31,19 @@
 
 ## Features
 
-| Area | What it does |
-| --- | --- |
-| **Instances** | Create and select Evolution Go instances, pair a WhatsApp account with a QR code, refresh an expired QR code, and follow connection status. |
-| **Chats** | Search conversations, start a chat by phone number, distinguish groups from direct chats, and open contact or group information. |
-| **Messaging** | Send text, upload and send media, play or download audio, forward a message, and use emoji from the built-in searchable picker. |
-| **Replies** | Select **Reply** from a message's context menu. The panel shows a quoted preview and sends the reply reference to WhatsApp when the configured Evolution Go build supports it. |
-| **Reactions** | Add or remove emoji reactions and see reaction counts and whether your own account reacted. |
-| **Message changes** | Show earlier message content and deletion state when Evolution Go sends the corresponding update or revoke event to the webhook. |
-| **Live updates** | Receive webhook events, persist them, and broadcast changes to authenticated browser sessions over Server-Sent Events (SSE). |
-| **Telegram alerts** | Send a structured notification for each newly received message, with sender, phone when available, group, text, and supported attachments. Outbox retries handle temporary Telegram errors without delaying the WhatsApp webhook. |
-| **Contacts and groups** | Display chat titles, profile pictures, phone numbers, and participant information when the connected API provides those fields. |
+| Area                      | What it does                                                                                                                                                                                                                      |
+| ------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Instances**             | Create and select Evolution Go instances, pair a WhatsApp account with a QR code, refresh an expired QR code, and follow connection status.                                                                                       |
+| **Chats**                 | Search conversations, start a chat by phone number, distinguish groups from direct chats, and open contact or group information.                                                                                                  |
+| **Messaging**             | Send text, upload and send media, play or download audio, forward a message, and use emoji from the built-in searchable picker.                                                                                                   |
+| **Replies**               | Select **Reply** from a message's context menu. The panel shows a quoted preview and sends the reply reference to WhatsApp when the configured Evolution Go build supports it.                                                    |
+| **Reactions**             | Add or remove emoji reactions and see reaction counts and whether your own account reacted.                                                                                                                                       |
+| **Message changes**       | Show earlier message content and deletion state when Evolution Go sends the corresponding update or revoke event to the webhook.                                                                                                  |
+| **Live updates**          | Receive webhook events, persist them, and broadcast changes to authenticated browser sessions over Server-Sent Events (SSE).                                                                                                      |
+| **Message receipts**      | Show sent, delivered, and read check marks from Evolution Go receipt events; group delivery/read state is aggregated across known participants.                                                                                   |
+| **Desktop notifications** | Installable PWA with taskbar icon/badge and push notifications, including sender and a message preview, while the app is closed.                                                                                                  |
+| **Telegram alerts**       | Send a structured notification for each newly received message, with sender, phone when available, group, text, and supported attachments. Outbox retries handle temporary Telegram errors without delaying the WhatsApp webhook. |
+| **Contacts and groups**   | Display chat titles, profile pictures, phone numbers, and participant information when the connected API provides those fields.                                                                                                   |
 
 ### Message history and event limits
 
@@ -68,17 +72,17 @@ The panel's HTTP API and the Evolution Go API communicate over a private Docker 
 
 ## Technology stack
 
-| Layer | Technology | Role |
-| --- | --- | --- |
-| Frontend | HTML, CSS, vanilla JavaScript | Responsive chat interface, contact drawer, media controls, emoji picker, and SSE updates. No frontend framework or build step is required. |
-| Backend | Node.js 24+, Express 5 | Authenticated JSON endpoints, webhook processing, Evolution Go integration, media handling, and SSE. |
-| Database | PostgreSQL, `pg` | Administrators, sessions, instances, chats, messages, reactions, reply metadata, edits, and event records. |
-| WhatsApp connection | Evolution Go | Instance creation, QR pairing, connection management, message delivery, and webhook events. |
-| Notifications | Telegram Bot API | Deliver formatted message alerts and supported media to a configured private group. |
-| Edge proxy | Caddy 2 | HTTPS certificates, TLS termination, response security headers, and reverse proxying. |
-| Containers | Docker and Docker Compose | Isolated deployment, health checks, persistent media, and container hardening. |
-| Cryptography | Node.js `crypto` | scrypt password derivation, SHA-256 token hashes, and AES-256-GCM encryption for stored content and files. |
-| UI data | Emoji data under Apache-2.0 | Searchable emoji catalog and categories, with its license included in `public/EMOJI-DATA-LICENSE.txt`. |
+| Layer               | Technology                                 | Role                                                                                                                                       |
+| ------------------- | ------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------ |
+| Frontend            | HTML, CSS, vanilla JavaScript              | Responsive chat interface, contact drawer, media controls, emoji picker, and SSE updates. No frontend framework or build step is required. |
+| Backend             | Node.js 24+, Express 5                     | Authenticated JSON endpoints, webhook processing, Evolution Go integration, media handling, and SSE.                                       |
+| Database            | PostgreSQL, `pg`                           | Administrators, sessions, instances, chats, messages, per-recipient receipts, reactions, reply metadata, edits, and event records.         |
+| WhatsApp connection | Evolution Go                               | Instance creation, QR pairing, connection management, message delivery, and webhook events.                                                |
+| Notifications       | Web Push, Service Worker, Telegram Bot API | Send Windows/browser push alerts and formatted Telegram notifications.                                                                     |
+| Edge proxy          | Caddy 2                                    | HTTPS certificates, TLS termination, response security headers, and reverse proxying.                                                      |
+| Containers          | Docker and Docker Compose                  | Isolated deployment, health checks, persistent media, and container hardening.                                                             |
+| Cryptography        | Node.js `crypto`                           | scrypt password derivation, SHA-256 token hashes, and AES-256-GCM encryption for stored content and files.                                 |
+| UI data             | Emoji data under Apache-2.0                | Searchable emoji catalog and categories, with its license included in `public/EMOJI-DATA-LICENSE.txt`.                                     |
 
 ### Main dependencies
 
@@ -88,6 +92,7 @@ The panel's HTTP API and the Evolution Go API communicate over a private Docker 
 - [`pg`](https://www.npmjs.com/package/pg) — PostgreSQL client.
 - [`multer`](https://www.npmjs.com/package/multer) — bounded multipart upload handling.
 - [`qrcode`](https://www.npmjs.com/package/qrcode) — QR rendering for instance pairing.
+- [`web-push`](https://www.npmjs.com/package/web-push) — encrypted Web Push delivery for installed PWAs.
 
 See `package.json` and `package-lock.json` for the complete, locked dependency list.
 
@@ -97,6 +102,7 @@ Security is built into the application and deployment configuration:
 
 - There is no public registration page. The initial administrator is created through a random, single-use setup token that expires after 24 hours.
 - Passwords are derived with scrypt; session identifiers and setup/webhook tokens are stored as hashes rather than plaintext.
+- Sessions expire after 24 hours without authenticated activity and renew while the panel is in use. Push subscriptions and the VAPID private key are encrypted with `APP_ENCRYPTION_KEY` in PostgreSQL.
 - Login and setup attempts are rate limited. Authenticated state-changing requests require CSRF protection; cookies are configured for secure use behind HTTPS.
 - The API requires an authenticated session except for the health check and the individually token-protected Evolution Go webhook.
 - Message payloads, webhook event bodies, instance API tokens, QR data, and uploaded media are encrypted with AES-256-GCM using `APP_ENCRYPTION_KEY`.
@@ -179,6 +185,8 @@ The repository includes a deployment flow for an existing Evolution Go installat
 
    Open `https://panel.example.com/#setup=YOUR_ONE_TIME_TOKEN`, create the administrator, and save the password in a password manager. The token is single-use and expires after 24 hours.
 
+5. Check container health and visit `/healthz` over the configured HTTPS URL. The health endpoint indicates application/database readiness; it does not prove WhatsApp is connected.
+
 ### Telegram notifications
 
 1. Add the bot to the destination Telegram group and allow it to send messages.
@@ -203,7 +211,13 @@ The repository includes a deployment flow for an existing Evolution Go installat
 
    Incoming WhatsApp messages are queued after the database transaction commits; duplicate events, outgoing messages, edits, deletions, and reactions do not create extra alerts. A worker retries temporary Telegram failures. Photos, audio, video, and documents are attached when Evolution Go delivered their media to the panel; if Telegram rejects a file permanently, the text alert still indicates the attachment.
 
-5. Check container health and visit `/healthz` over the configured HTTPS URL. The health endpoint indicates application/database readiness; it does not prove WhatsApp is connected.
+### Windows desktop notifications
+
+1. Open the HTTPS panel in Microsoft Edge and install it from **Settings and more → Apps → Install this site as an app**.
+2. Pin the installed app to the taskbar, open it, sign in, and select the bell button to allow notifications.
+3. Keep Windows notifications enabled for Microsoft Edge. New messages display the sender and a short message preview; the app icon badge reflects unread messages when the browser and Windows support it.
+
+The app creates its VAPID key pair on first startup and stores the private key encrypted in PostgreSQL. The key remains stable across container restarts. Browser permission is required for push delivery; the existing tab title/favicon count continues to work independently.
 
 The first server preparation creates a dedicated database role/database, generates an encryption key and database password, and writes protected runtime files. Subsequent runs leave existing runtime files unchanged. Keep those files private and back them up securely.
 

@@ -30,9 +30,12 @@ const $ = (s) => document.querySelector(s),
     titleShowingMessage: false,
     titleFaviconCount: 0,
     titleFaviconDataUrl: "",
+    sessionTimer: 0,
+    pushRegistration: null,
+    pendingNotificationChat: null,
   };
 const BASE_PAGE_TITLE = document.title || "WhatsApp Panel";
-const BASE_FAVICON_URL = "/favicon.svg?v=20261118-unread-icon";
+const BASE_FAVICON_URL = "/favicon.svg?v=20261203-status-icon";
 function show(id, on) {
   $(id).classList.toggle("hidden", !on);
 }
@@ -92,6 +95,8 @@ function updateUnreadTitle() {
     0,
   );
   setUnreadTitle(total);
+  if (total > 0) navigator.setAppBadge?.(total).catch?.(() => {});
+  else navigator.clearAppBadge?.().catch?.(() => {});
 }
 const THEME_STORAGE_KEY = "whatsapp-panel-theme";
 function initialTheme() {
@@ -170,6 +175,8 @@ function loginScreen() {
   show("#app", false);
 }
 function logoutLocal() {
+  if (state.sessionTimer) clearInterval(state.sessionTimer);
+  state.sessionTimer = 0;
   state.user = "";
   state.csrf = "";
   loginScreen();
@@ -246,6 +253,149 @@ async function enterPanel() {
   $("#logout").textContent = state.user.slice(0, 1).toUpperCase();
   await refreshInstances();
   listen();
+  startSessionHeartbeat();
+  configurePushButton().catch(() => {});
+  await openChatFromNotificationUrl();
+  if (state.pendingNotificationChat) {
+    const pendingChat = state.pendingNotificationChat;
+    state.pendingNotificationChat = null;
+    await openChatFromServiceWorker(pendingChat);
+  }
+}
+function startSessionHeartbeat() {
+  if (state.sessionTimer) clearInterval(state.sessionTimer);
+  state.sessionTimer = window.setInterval(
+    () => {
+      if (state.user && document.visibilityState === "visible")
+        api("/api/session/refresh").catch(() => {});
+    },
+    10 * 60 * 1000,
+  );
+}
+async function openChatFromNotificationUrl() {
+  const url = new URL(window.location.href),
+    instanceId = url.searchParams.get("instanceId"),
+    chatJid = url.searchParams.get("chatJid");
+  if (!instanceId || !chatJid) return;
+  if (state.instance !== instanceId) {
+    state.instance = instanceId;
+    await refreshInstances();
+  }
+  const chat = state.chats.find((row) => row.jid === chatJid);
+  if (chat) await openChat(chat);
+  url.searchParams.delete("instanceId");
+  url.searchParams.delete("chatJid");
+  window.history.replaceState({}, "", url);
+}
+function decodePushKey(value) {
+  const padding = "=".repeat((4 - (value.length % 4)) % 4),
+    base64 = (value + padding).replace(/-/g, "+").replace(/_/g, "/"),
+    raw = window.atob(base64);
+  return Uint8Array.from(raw, (character) => character.charCodeAt(0));
+}
+async function configurePushButton() {
+  const button = $("#push-toggle");
+  if (!button) return;
+  if (
+    !("serviceWorker" in navigator) ||
+    !("PushManager" in window) ||
+    !("Notification" in window)
+  ) {
+    button.disabled = true;
+    button.title = "Push notifications are not supported by this browser";
+    return;
+  }
+  state.pushRegistration = await navigator.serviceWorker.register(
+    "/service-worker.js",
+    { scope: "/" },
+  );
+  const subscription =
+    await state.pushRegistration.pushManager.getSubscription();
+  if (subscription && Notification.permission === "granted")
+    await api("/api/push/subscription", {
+      method: "POST",
+      body: JSON.stringify({ subscription: subscription.toJSON() }),
+    });
+  button.disabled = Notification.permission === "denied" && !subscription;
+  button.textContent = subscription ? "🔔" : "🔕";
+  button.title = subscription
+    ? "Disable desktop notifications"
+    : "Enable desktop notifications";
+  button.setAttribute("aria-label", button.title);
+}
+async function togglePushNotifications() {
+  const button = $("#push-toggle");
+  try {
+    if (!state.pushRegistration)
+      state.pushRegistration = await navigator.serviceWorker.register(
+        "/service-worker.js",
+        { scope: "/" },
+      );
+    const manager = state.pushRegistration.pushManager,
+      current = await manager.getSubscription();
+    if (current) {
+      await api("/api/push/subscription", {
+        method: "DELETE",
+        body: JSON.stringify({ endpoint: current.endpoint }),
+      });
+      await current.unsubscribe();
+      toast("Desktop notifications disabled.");
+    } else {
+      const permission = await Notification.requestPermission();
+      if (permission !== "granted")
+        throw new Error(
+          "Allow notifications in your browser settings to enable desktop alerts.",
+        );
+      const { publicKey } = await api("/api/push/public-key"),
+        subscription = await manager.subscribe({
+          userVisibleOnly: true,
+          applicationServerKey: decodePushKey(publicKey),
+        });
+      await api("/api/push/subscription", {
+        method: "POST",
+        body: JSON.stringify({ subscription: subscription.toJSON() }),
+      });
+      toast("Desktop notifications enabled.");
+    }
+    await configurePushButton();
+  } catch (error) {
+    if (button) button.title = error.message;
+    toast(error.message || "Could not configure desktop notifications.");
+  }
+}
+async function unregisterPushSubscription() {
+  try {
+    const registration =
+        state.pushRegistration ||
+        ("serviceWorker" in navigator
+          ? await navigator.serviceWorker.getRegistration("/")
+          : null),
+      subscription = await registration?.pushManager?.getSubscription();
+    if (!subscription) return;
+    try {
+      await api("/api/push/subscription", {
+        method: "DELETE",
+        body: JSON.stringify({ endpoint: subscription.endpoint }),
+      });
+    } finally {
+      await subscription.unsubscribe().catch(() => {});
+    }
+  } catch {}
+}
+async function openChatFromServiceWorker(data) {
+  if (!data?.chatJid || !data?.instanceId) return;
+  if (state.instance !== data.instanceId) {
+    state.instance = data.instanceId;
+    await refreshInstances();
+  }
+  const chat = state.chats.find((row) => row.jid === data.chatJid);
+  if (chat) await openChat(chat);
+}
+function handleServiceWorkerMessage(event) {
+  if (event.data?.type === "open-chat") {
+    if (state.user) openChatFromServiceWorker(event.data).catch(() => {});
+    else state.pendingNotificationChat = event.data;
+  } else if (event.data?.type === "push-update" && state.user) loadChats();
 }
 function listen() {
   if (state.es) state.es.close();
@@ -701,8 +851,7 @@ function clearEdit(restoreDraft = true) {
     input = $("#message-input"),
     sendButton = $("#send-message");
   state.editingMessage = null;
-  if (wasEditing && input)
-    input.value = restoreDraft ? state.editDraft : "";
+  if (wasEditing && input) input.value = restoreDraft ? state.editDraft : "";
   state.editDraft = "";
   if (composer) {
     composer.classList.remove("edit-active");
@@ -752,10 +901,7 @@ function canEditMessage(message) {
   );
 }
 function startEdit(message) {
-  if (
-    !canEditMessage(message)
-  )
-    return;
+  if (!canEditMessage(message)) return;
   closeMessageMenus();
   closeEmojiPicker();
   clearReply();
@@ -1095,7 +1241,9 @@ function renderMessages() {
           b.append(preview);
         } else if (
           String(m.type).toLowerCase().includes("video") ||
-          String(m.mime || "").toLowerCase().startsWith("video/") ||
+          String(m.mime || "")
+            .toLowerCase()
+            .startsWith("video/") ||
           isGifPlayback
         ) {
           const v = document.createElement("video");
@@ -1127,6 +1275,22 @@ function renderMessages() {
         hour: "2-digit",
         minute: "2-digit",
       }) + (m.edited ? " · edited" : "");
+    if (m.fromMe) {
+      const status = ["sent", "delivered", "read"].includes(m.status)
+          ? m.status
+          : "sent",
+        mark = document.createElement("span");
+      mark.className = "message-status status-" + status;
+      mark.textContent = status === "sent" ? "✓" : "✓✓";
+      mark.title =
+        status === "read"
+          ? "Read"
+          : status === "delivered"
+            ? "Delivered"
+            : "Sent";
+      mark.setAttribute("aria-label", mark.title);
+      tm.append(document.createTextNode(" "), mark);
+    }
     b.append(tm);
     if (m.reactions?.length) {
       const reactions = document.createElement("div");
@@ -1354,7 +1518,8 @@ async function sendMediaFile(file, options = {}) {
   const f = new FormData();
   const instanceId = options.instanceId || state.instance,
     jid = options.jid || state.chat,
-    replyTo = options.replyTo === undefined ? state.replyTo?.id : options.replyTo;
+    replyTo =
+      options.replyTo === undefined ? state.replyTo?.id : options.replyTo;
   f.append("instanceId", instanceId);
   f.append("jid", jid);
   f.append("file", file);
@@ -1370,7 +1535,8 @@ async function sendMediaFile(file, options = {}) {
   }
 }
 function queueImagePreview(file) {
-  if (!state.chat || !state.instance || !file?.type?.startsWith("image/")) return;
+  if (!state.chat || !state.instance || !file?.type?.startsWith("image/"))
+    return;
   if (state.sendingImage) {
     toast("Wait for the current image to finish sending.");
     return;
@@ -1629,6 +1795,11 @@ async function forward(e) {
   }
 }
 document.addEventListener("DOMContentLoaded", async () => {
+  if ("serviceWorker" in navigator)
+    navigator.serviceWorker.addEventListener(
+      "message",
+      handleServiceWorkerMessage,
+    );
   $("#theme-toggle").addEventListener("click", () => {
     const current = document.documentElement.dataset.theme;
     applyTheme(current === "dark" ? "light" : "dark", true);
@@ -1784,8 +1955,7 @@ document.addEventListener("DOMContentLoaded", async () => {
     else if (!$("#image-send-modal").classList.contains("hidden")) {
       if (!state.sendingImage) closeImagePreview();
       return;
-    }
-    else if (!$("#emoji-picker").classList.contains("hidden"))
+    } else if (!$("#emoji-picker").classList.contains("hidden"))
       closeEmojiPicker();
     else if (document.querySelector(".message-context-menu:not(.hidden)"))
       closeMessageMenus();
@@ -1799,11 +1969,16 @@ document.addEventListener("DOMContentLoaded", async () => {
   };
   window.addEventListener("focus", refreshReadChat);
   document.addEventListener("visibilitychange", () => {
-    if (document.visibilityState === "visible") refreshReadChat();
+    if (document.visibilityState === "visible") {
+      refreshReadChat();
+      if (state.user) api("/api/session/refresh").catch(() => {});
+    }
   });
+  $("#push-toggle").addEventListener("click", togglePushNotifications);
   $("#connect-btn").addEventListener("click", reconnect);
   $("#forward-form").addEventListener("submit", forward);
   $("#logout").addEventListener("click", async () => {
+    await unregisterPushSubscription();
     try {
       await api("/api/logout", { method: "POST", body: "{}" });
     } catch {}

@@ -6,6 +6,7 @@ const crypto = require("node:crypto"),
 const express = require("express"),
   helmet = require("helmet"),
   multer = require("multer"),
+  webpush = require("web-push"),
   QRCode = require("qrcode"),
   { Pool } = require("pg"),
   { rateLimit } = require("express-rate-limit"),
@@ -38,6 +39,7 @@ const C = {
   key: process.env.EVOLUTION_API_KEY,
   telegramToken: process.env.TELEGRAM_BOT_TOKEN || "",
   telegramChatId: process.env.TELEGRAM_CHAT_ID || "",
+  vapidSubject: process.env.VAPID_SUBJECT || "mailto:admin@example.com",
   enc: Buffer.from(process.env.APP_ENCRYPTION_KEY || "", "hex"),
   media: process.env.MEDIA_DIR || "/app/data/media",
 };
@@ -117,6 +119,20 @@ async function migrate() {
   await pool.query(
     "CREATE TABLE IF NOT EXISTS telegram_outbox(id bigserial primary key,instance_id text not null,chat_jid text not null,message_id text not null,status text not null default 'pending',attempts integer not null default 0,available_at timestamptz not null default now(),locked_at timestamptz,text_parts_sent integer not null default 0,media_sent boolean not null default false,last_error text,created_at timestamptz not null default now(),unique(instance_id,chat_jid,message_id)); CREATE INDEX IF NOT EXISTS telegram_outbox_pending ON telegram_outbox(status,available_at,created_at)",
   );
+  await pool.query(
+    "CREATE TABLE IF NOT EXISTS message_receipts(instance_id text not null references instances(id) on delete cascade,chat_jid text not null,message_id text not null,participant_jid text not null,status text not null check(status in ('delivered','read')),received_at timestamptz not null default now(),primary key(instance_id,chat_jid,message_id,participant_jid)); CREATE INDEX IF NOT EXISTS message_receipts_message ON message_receipts(instance_id,chat_jid,message_id); CREATE TABLE IF NOT EXISTS group_participants(instance_id text not null references instances(id) on delete cascade,chat_jid text not null,participant_jid text not null,is_self boolean not null default false,updated_at timestamptz not null default now(),primary key(instance_id,chat_jid,participant_jid)); CREATE INDEX IF NOT EXISTS group_participants_chat ON group_participants(instance_id,chat_jid); CREATE TABLE IF NOT EXISTS group_rosters(instance_id text not null references instances(id) on delete cascade,chat_jid text not null,participant_count integer not null default 0,updated_at timestamptz not null default now(),primary key(instance_id,chat_jid)); CREATE TABLE IF NOT EXISTS push_vapid(id boolean primary key default true check(id),public_key text not null,private_key_enc text not null); CREATE TABLE IF NOT EXISTS push_subscriptions(endpoint_hash text primary key,admin_id bigint not null references admins(id) on delete cascade,subscription_enc text not null,created_at timestamptz not null default now(),updated_at timestamptz not null default now()); CREATE INDEX IF NOT EXISTS push_subscriptions_admin ON push_subscriptions(admin_id)",
+  );
+  const vapid = await pool.query("select 1 from push_vapid where id=true");
+  if (!vapid.rowCount) {
+    const keys = webpush.generateVAPIDKeys();
+    await pool.query(
+      "insert into push_vapid(id,public_key,private_key_enc) values(true,$1,$2) on conflict(id) do nothing",
+      [keys.publicKey, seal(keys.privateKey)],
+    );
+  }
+  await pool.query(
+    "update sessions set expires_at=last_seen+interval '24 hours' where expires_at>now()",
+  );
   await backfillExistingMessageSenderMetadata();
 }
 function emit(type, data) {
@@ -190,12 +206,17 @@ async function auth(q, r, n) {
       !equal(q.headers["x-csrf-token"] || "", u.csrf)
     )
       return r.status(403).json({ error: "csrf_failed" });
-    if (Date.now() - new Date(u.last_seen) > 60000)
-      pool
-        .query("update sessions set last_seen=now() where token_hash=$1", [
-          u.token_hash,
-        ])
-        .catch(() => {});
+    await pool.query(
+      "update sessions set last_seen=now(),expires_at=now()+interval '24 hours' where token_hash=$1",
+      [u.token_hash],
+    );
+    r.cookie("__Host-panel", token, {
+      httpOnly: true,
+      secure: true,
+      sameSite: "strict",
+      path: "/",
+      maxAge: 86400000,
+    });
     n();
   } catch (e) {
     n(e);
@@ -271,7 +292,7 @@ app.post("/api/setup/complete", setupLimit, async (q, r, n) => {
       sess = rand(),
       csrf = rand(24);
     await c.query(
-      "insert into sessions(token_hash,admin_id,csrf,expires_at) values($1,$2,$3,now()+interval '12 hours')",
+      "insert into sessions(token_hash,admin_id,csrf,expires_at) values($1,$2,$3,now()+interval '24 hours')",
       [hash(sess), a.rows[0].id, csrf],
     );
     await c.query("commit");
@@ -281,7 +302,7 @@ app.post("/api/setup/complete", setupLimit, async (q, r, n) => {
       secure: true,
       sameSite: "strict",
       path: "/",
-      maxAge: 43200000,
+      maxAge: 86400000,
     });
     r.json({ username: a.rows[0].username, csrf });
   } catch (e) {
@@ -303,7 +324,7 @@ app.post("/api/login", loginLimit, async (q, r, n) => {
     const sess = rand(),
       csrf = rand(24);
     await pool.query(
-      "insert into sessions(token_hash,admin_id,csrf,expires_at) values($1,$2,$3,now()+interval '12 hours')",
+      "insert into sessions(token_hash,admin_id,csrf,expires_at) values($1,$2,$3,now()+interval '24 hours')",
       [hash(sess), u.id, csrf],
     );
     r.cookie("__Host-panel", sess, {
@@ -311,7 +332,7 @@ app.post("/api/login", loginLimit, async (q, r, n) => {
       secure: true,
       sameSite: "strict",
       path: "/",
-      maxAge: 43200000,
+      maxAge: 86400000,
     });
     r.json({ username: u.username, csrf });
   } catch (e) {
@@ -321,6 +342,55 @@ app.post("/api/login", loginLimit, async (q, r, n) => {
 app.get("/api/me", auth, (q, r) =>
   r.json({ username: q.user.username, csrf: q.csrf }),
 );
+app.get("/api/session/refresh", auth, (q, r) => r.json({ ok: true }));
+app.get("/api/push/public-key", auth, async (q, r, n) => {
+  try {
+    const row = (
+      await pool.query("select public_key from push_vapid where id=true")
+    ).rows[0];
+    if (!row) return r.status(503).json({ error: "push_unavailable" });
+    r.json({ publicKey: row.public_key });
+  } catch (e) {
+    n(e);
+  }
+});
+app.post("/api/push/subscription", auth, async (q, r, n) => {
+  try {
+    const subscription = q.body?.subscription;
+    if (
+      !subscription ||
+      typeof subscription.endpoint !== "string" ||
+      !subscription.endpoint.startsWith("https://") ||
+      typeof subscription.keys?.p256dh !== "string" ||
+      typeof subscription.keys?.auth !== "string"
+    )
+      return r.status(400).json({ error: "invalid_push_subscription" });
+    await pool.query(
+      "insert into push_subscriptions(endpoint_hash,admin_id,subscription_enc) values($1,$2,$3) on conflict(endpoint_hash) do update set admin_id=excluded.admin_id,subscription_enc=excluded.subscription_enc,updated_at=now()",
+      [
+        hash(subscription.endpoint),
+        q.user.aid,
+        seal(JSON.stringify(subscription)),
+      ],
+    );
+    r.sendStatus(204);
+  } catch (e) {
+    n(e);
+  }
+});
+app.delete("/api/push/subscription", auth, async (q, r, n) => {
+  try {
+    const endpoint = String(q.body?.endpoint || "");
+    if (endpoint.startsWith("https://"))
+      await pool.query(
+        "delete from push_subscriptions where endpoint_hash=$1 and admin_id=$2",
+        [hash(endpoint), q.user.aid],
+      );
+    r.sendStatus(204);
+  } catch (e) {
+    n(e);
+  }
+});
 app.post("/api/logout", auth, async (q, r) => {
   await pool.query("delete from sessions where token_hash=$1", [
     hash(cookie(q)),
@@ -411,10 +481,156 @@ async function evoInstance(id, p, o = {}) {
     });
   return evo(p, { ...o, instanceToken: open(row.api_token_enc).toString() });
 }
+async function loadVapidConfig() {
+  const row = (
+    await pool.query(
+      "select public_key,private_key_enc from push_vapid where id=true",
+    )
+  ).rows[0];
+  if (!row) throw new Error("Push notification keys are unavailable");
+  webpush.setVapidDetails(
+    C.vapidSubject,
+    row.public_key,
+    open(row.private_key_enc).toString(),
+  );
+  return row.public_key;
+}
+async function sendPushNotification(notification) {
+  try {
+    await loadVapidConfig();
+    const [subscriptions, unread] = await Promise.all([
+      pool.query(
+        "select endpoint_hash,subscription_enc from push_subscriptions",
+      ),
+      pool.query(
+        "select count(*)::int unread_count from messages m join chats c on c.instance_id=m.instance_id and c.jid=m.chat_jid where m.from_me=false and m.id>c.read_through_id",
+      ),
+    ]);
+    if (!subscriptions.rowCount) return;
+    const payload = JSON.stringify({
+      ...notification,
+      unreadCount: Number(unread.rows[0]?.unread_count || 0),
+    });
+    await Promise.all(
+      subscriptions.rows.map(async (row) => {
+        try {
+          const subscription = JSON.parse(
+            open(row.subscription_enc).toString(),
+          );
+          await webpush.sendNotification(subscription, payload, {
+            TTL: 300,
+            urgency: "normal",
+          });
+          await pool.query(
+            "update push_subscriptions set updated_at=now() where endpoint_hash=$1",
+            [row.endpoint_hash],
+          );
+        } catch (error) {
+          if ([404, 410].includes(Number(error.statusCode)))
+            await pool.query(
+              "delete from push_subscriptions where endpoint_hash=$1",
+              [row.endpoint_hash],
+            );
+          else console.error("Push notification delivery failed");
+        }
+      }),
+    );
+  } catch {
+    console.error("Push notification could not be prepared");
+  }
+}
+async function refreshGroupRoster(instanceId, jid) {
+  const current = (
+    await pool.query(
+      "select updated_at from group_rosters where instance_id=$1 and chat_jid=$2",
+      [instanceId, jid],
+    )
+  ).rows[0];
+  if (
+    current &&
+    Date.now() - new Date(current.updated_at).getTime() < 5 * 60_000
+  )
+    return;
+  const data = unwrap(
+    await evoInstance(instanceId, "/group/info", {
+      method: "POST",
+      body: { groupJid: jid },
+    }),
+  );
+  const rows = Array.isArray(data.Participants)
+      ? data.Participants
+      : Array.isArray(data.participants)
+        ? data.participants
+        : [],
+    participants = rows
+      .map((participant) => {
+        const jid =
+          typeof participant === "string"
+            ? participant
+            : String(participant.JID || participant.jid || "");
+        return {
+          jid,
+          self:
+            typeof participant === "object" &&
+            Boolean(
+              participant.IsMe ||
+              participant.isMe ||
+              participant.IsSelf ||
+              participant.isSelf,
+            ),
+        };
+      })
+      .filter((participant) => participant.jid);
+  if (!participants.length) return;
+  const db = await pool.connect();
+  try {
+    await db.query("begin");
+    await db.query(
+      "delete from group_participants where instance_id=$1 and chat_jid=$2",
+      [instanceId, jid],
+    );
+    for (const participant of participants)
+      await db.query(
+        "insert into group_participants(instance_id,chat_jid,participant_jid,is_self) values($1,$2,$3,$4) on conflict(instance_id,chat_jid,participant_jid) do update set is_self=excluded.is_self,updated_at=now()",
+        [instanceId, jid, participant.jid, participant.self],
+      );
+    await db.query(
+      "insert into group_rosters(instance_id,chat_jid,participant_count) values($1,$2,$3) on conflict(instance_id,chat_jid) do update set participant_count=excluded.participant_count,updated_at=now()",
+      [
+        instanceId,
+        jid,
+        Number(
+          data.ParticipantCount || data.participantCount || participants.length,
+        ),
+      ],
+    );
+    const sent = await db.query(
+      "select message_id from messages where instance_id=$1 and chat_jid=$2 and from_me=true and status='sent' and message_id is not null",
+      [instanceId, jid],
+    );
+    await db.query("commit");
+    for (const message of sent.rows)
+      await updateGroupMessageStatus(instanceId, jid, message.message_id);
+  } catch (error) {
+    await db.query("rollback").catch(() => {});
+    throw error;
+  } finally {
+    db.release();
+  }
+}
+async function updateGroupMessageStatus(instanceId, jid, messageId) {
+  const result = await pool.query(
+    "with roster as (select count(gp.participant_jid)::int total,count(*) filter(where gp.is_self)::int self_count,coalesce(max(gr.participant_count),count(gp.participant_jid))::int participant_count from group_participants gp left join group_rosters gr on gr.instance_id=gp.instance_id and gr.chat_jid=gp.chat_jid where gp.instance_id=$1 and gp.chat_jid=$2), expected as (select case when participant_count=0 then 0 when self_count>0 then greatest(participant_count-self_count,0) else greatest(participant_count-1,1) end total from roster), receipts as (select count(*) filter(where mr.status in ('delivered','read'))::int delivered,count(*) filter(where mr.status='read')::int read from group_participants gp left join message_receipts mr on mr.instance_id=gp.instance_id and mr.chat_jid=gp.chat_jid and mr.message_id=$3 and mr.participant_jid=gp.participant_jid and gp.is_self=false where gp.instance_id=$1 and gp.chat_jid=$2), status as (select case when expected.total=0 then 'sent' when receipts.read>=expected.total then 'read' when receipts.delivered>=expected.total then 'delivered' else 'sent' end value from expected,receipts) update messages set status=(select value from status) where instance_id=$1 and chat_jid=$2 and message_id=$3 and from_me=true returning status",
+    [instanceId, jid, messageId],
+  );
+  return result.rows[0]?.status || "sent";
+}
 const isDirectJid = (jid) => /@(s\.whatsapp\.net|c\.us|lid)$/i.test(jid);
 const isPhoneJid = (jid) => /@(s\.whatsapp\.net|c\.us)$/i.test(jid);
 function directJidPair(values) {
-  const pair = [...new Set(values.map((x) => String(x || "")).filter(isDirectJid))];
+  const pair = [
+    ...new Set(values.map((x) => String(x || "")).filter(isDirectJid)),
+  ];
   if (pair.length !== 2) return null;
   const phone = pair.find(isPhoneJid),
     lid = pair.find((jid) => /@lid$/i.test(jid));
@@ -474,7 +690,8 @@ async function mergeChatJid(db, instanceId, source, target) {
 }
 async function linkDirectChatJids(db, instanceId, values, preferred = "") {
   const pair = directJidPair(values);
-  if (!pair) return resolveDirectChatJid(db, instanceId, preferred || values[0] || "");
+  if (!pair)
+    return resolveDirectChatJid(db, instanceId, preferred || values[0] || "");
   const { phone, lid } = pair;
   await db.query("select pg_advisory_xact_lock(hashtext($1), hashtext($2))", [
     instanceId,
@@ -1088,6 +1305,7 @@ app.get("/api/chats/:jid/messages", auth, async (q, r, n) => {
         mediaId: m.media_id,
         deleted: m.deleted,
         edited: m.edited,
+        status: m.from_me ? m.status || "sent" : "received",
         time: m.ts,
         versions: m.versions.map((v) => ({
           content: JSON.parse(open(v.content_enc).toString()),
@@ -1246,8 +1464,11 @@ app.get("/api/participants/:jid/info", auth, async (q, r, n) => {
 });
 const MEDIA_MIME_BY_EXTENSION = {
   ".avif": "image/avif",
+  ".aac": "audio/aac",
+  ".amr": "audio/amr",
   ".csv": "text/csv",
   ".gif": "image/gif",
+  ".flac": "audio/flac",
   ".jpeg": "image/jpeg",
   ".jpg": "image/jpeg",
   ".m4a": "audio/mp4",
@@ -1260,18 +1481,24 @@ const MEDIA_MIME_BY_EXTENSION = {
   ".opus": "audio/ogg",
   ".pdf": "application/pdf",
   ".png": "image/png",
-  ".pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
-  ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+  ".pptx":
+    "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+  ".docx":
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
   ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
   ".webm": "video/webm",
   ".webp": "image/webp",
   ".wav": "audio/wav",
 };
 const MEDIA_EXTENSION_BY_MIME = {
+  "audio/aac": ".aac",
+  "audio/amr": ".amr",
+  "audio/flac": ".flac",
   "audio/mp4": ".m4a",
   "audio/mpeg": ".mp3",
   "audio/ogg": ".ogg",
   "audio/wav": ".wav",
+  "audio/webm": ".webm",
   "audio/x-wav": ".wav",
   "image/avif": ".avif",
   "image/gif": ".gif",
@@ -1284,9 +1511,11 @@ const MEDIA_EXTENSION_BY_MIME = {
   "video/x-matroska": ".mkv",
   "application/pdf": ".pdf",
   "application/zip": ".zip",
-  "application/vnd.openxmlformats-officedocument.presentationml.presentation": ".pptx",
+  "application/vnd.openxmlformats-officedocument.presentationml.presentation":
+    ".pptx",
   "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": ".xlsx",
-  "application/vnd.openxmlformats-officedocument.wordprocessingml.document": ".docx",
+  "application/vnd.openxmlformats-officedocument.wordprocessingml.document":
+    ".docx",
   "application/vnd.ms-excel": ".xls",
   "application/vnd.ms-powerpoint": ".ppt",
   "application/msword": ".doc",
@@ -1296,7 +1525,7 @@ const MEDIA_EXTENSION_BY_MIME = {
 function mediaNameWithExtension(name, mime) {
   const normalizedName =
     path
-      .basename(String(name || "media"))
+      .basename(String(name || "media").replace(/\\/g, "/"))
       .replace(/[\x00-\x1f\x7f]/g, "")
       .trim() || "media";
   const extension = MEDIA_EXTENSION_BY_MIME[String(mime || "").toLowerCase()];
@@ -1307,13 +1536,62 @@ function mediaNameWithExtension(name, mime) {
     return normalizedName.slice(0, -currentExtension.length) + extension;
   return extension ? normalizedName + extension : normalizedName;
 }
-function mediaMetadata(buf, mime, name, type, gifPlayback = false) {
-  const originalName =
+function mediaDisposition(name, inline = false) {
+  const safeName =
       path
-        .basename(String(name || "media"))
+        .basename(String(name || "download").replace(/\\/g, "/"))
         .replace(/[\x00-\x1f\x7f]/g, "")
-        .trim() || "media",
-    extension = path.extname(originalName).toLowerCase();
+        .trim() || "download",
+    asciiName = safeName.replace(/[^\x20-\x7e]/g, "_").replace(/[\\"]+/g, "_");
+  return `${inline ? "inline" : "attachment"}; filename="${asciiName}"; filename*=UTF-8''${encodeURIComponent(safeName)}`;
+}
+function mediaMetadata(
+  buf,
+  mime,
+  name,
+  type,
+  gifPlayback = false,
+  fallbackKey = "",
+) {
+  let originalName =
+    path
+      .basename(String(name || "media").replace(/\\/g, "/"))
+      .replace(/[\x00-\x1f\x7f]/g, "")
+      .trim() || "media";
+  const kind = String(type || "").toLowerCase(),
+    initialMime = String(mime || "")
+      .split(";")[0]
+      .trim()
+      .toLowerCase(),
+    isGenericName = /^media(?:\.[a-z0-9]+)?$/i.test(originalName);
+  if (isGenericName) {
+    const key = String(fallbackKey || Date.now()),
+      parsedDate = new Date(key.split("_")[0]),
+      date = (Number.isNaN(parsedDate.getTime()) ? new Date() : parsedDate)
+        .toISOString()
+        .replace(/[-:T.Z]/g, "")
+        .slice(0, 14),
+      suffix =
+        key
+          .replace(/[^a-z0-9]/gi, "")
+          .slice(-6)
+          .toLowerCase() || "audio";
+    const kindName =
+      kind.includes("audio") ||
+      kind === "ptt" ||
+      initialMime.startsWith("audio/")
+        ? "audio"
+        : kind.includes("image") || initialMime.startsWith("image/")
+          ? "image"
+          : kind.includes("video") || initialMime.startsWith("video/")
+            ? "video"
+            : kind.includes("document") ||
+                initialMime.startsWith("application/")
+              ? "file"
+              : "media";
+    originalName = `${kindName}_${date}_${suffix}`;
+  }
+  const extension = path.extname(originalName).toLowerCase();
   let normalizedMime = String(mime || "")
     .split(";")[0]
     .trim()
@@ -1335,13 +1613,15 @@ function mediaMetadata(buf, mime, name, type, gifPlayback = false) {
     )
       normalizedMime = "image/webp";
     else if (buf.subarray(4, 8).toString("ascii") === "ftyp")
-      normalizedMime = "video/mp4";
+      normalizedMime =
+        initialMime.startsWith("audio/") || kind.includes("audio")
+          ? "audio/mp4"
+          : "video/mp4";
     else if (buf.subarray(0, 4).toString("ascii") === "OggS")
       normalizedMime = "audio/ogg";
     else if (buf.subarray(0, 4).toString("ascii") === "%PDF")
       normalizedMime = "application/pdf";
   }
-  const kind = String(type || "").toLowerCase();
   if (!normalizedMime || normalizedMime === "application/octet-stream") {
     if (gifPlayback || kind.includes("gif") || kind.includes("video"))
       normalizedMime = "video/mp4";
@@ -1382,7 +1662,7 @@ async function removeMedia(id) {
 async function getFile(id) {
   const m = (
     await pool.query(
-      "select media.*,coalesce((select msg_type from messages where media_id=media.id order by ts desc limit 1),'') media_type from media where id=$1",
+      "select media.*,coalesce((select msg_type from messages where media_id=media.id order by ts desc limit 1),'') media_type,(select ts from messages where media_id=media.id order by ts desc limit 1) message_ts,(select message_id from messages where media_id=media.id order by ts desc limit 1) message_id from media where id=$1",
       [id],
     )
   ).rows[0];
@@ -1391,7 +1671,14 @@ async function getFile(id) {
     d = crypto.createDecipheriv("aes-256-gcm", C.enc, b.subarray(0, 12));
   d.setAuthTag(b.subarray(12, 28));
   const plain = Buffer.concat([d.update(b.subarray(28)), d.final()]),
-    metadata = mediaMetadata(plain, m.mime, m.original, m.media_type);
+    metadata = mediaMetadata(
+      plain,
+      m.mime,
+      m.original,
+      m.media_type,
+      false,
+      `${m.message_ts || Date.now()}_${m.message_id || m.id}`,
+    );
   return {
     m: { ...m, mime: metadata.mime, original: metadata.original },
     b: plain,
@@ -1494,7 +1781,8 @@ async function deliverTelegramNotification(queue) {
       chatName: row.chat_name,
       isGroup: row.is_group,
       timestamp: formatTelegramTimestamp(row.ts),
-      text: bodyText || (row.media_id ? mediaLabel(row.mime, row.msg_type) : ""),
+      text:
+        bodyText || (row.media_id ? mediaLabel(row.mime, row.msg_type) : ""),
       mime: row.mime,
       type: row.msg_type,
     }),
@@ -1905,7 +2193,8 @@ app.post("/api/messages/:id/edit", auth, async (q, r, n) => {
       await c.query("rollback");
       transaction = false;
       return r.status(422).json({
-        error: "WhatsApp only allows message edits within 15 minutes after sending.",
+        error:
+          "WhatsApp only allows message edits within 15 minutes after sending.",
       });
     }
     const current = JSON.parse(open(message.content_enc).toString());
@@ -2025,8 +2314,7 @@ app.get("/api/media/:id", auth, async (q, r, n) => {
     if (!f) return r.sendStatus(404);
     r.set({
       "Content-Type": f.m.mime,
-      "Content-Disposition":
-        "inline; filename*=UTF-8''" + encodeURIComponent(f.m.original),
+      "Content-Disposition": mediaDisposition(f.m.original, true),
       "X-Content-Type-Options": "nosniff",
     });
     r.send(f.b);
@@ -2040,8 +2328,7 @@ app.get("/api/media/:id/download", auth, async (q, r, n) => {
     if (!f) return r.sendStatus(404);
     r.set({
       "Content-Type": f.m.mime,
-      "Content-Disposition":
-        "attachment; filename*=UTF-8''" + encodeURIComponent(f.m.original),
+      "Content-Disposition": mediaDisposition(f.m.original),
       "X-Content-Type-Options": "nosniff",
     });
     r.send(f.b);
@@ -2125,6 +2412,9 @@ app.post("/api/webhook/:id/:token", async (q, r, n) => {
   const c = await pool.connect();
   let fp = "";
   const notifications = [];
+  const refreshGroups = new Set();
+  const groupMessageUpdates = [];
+  let pushPayload = null;
   try {
     const ins = (
       await c.query("select webhook_hash from instances where id=$1", [
@@ -2256,7 +2546,101 @@ app.post("/api/webhook/:id/:token", async (q, r, n) => {
       target = String(
         m.protocolMessage?.key?.ID || m.protocolMessage?.key?.Id || mid,
       );
-    if (reactionMessage) {
+    if (eventKey.includes("receipt")) {
+      const receipt = d.Receipt || d.receipt || d,
+        rawStatus = String(
+          receipt.State ||
+            receipt.state ||
+            receipt.ReceiptType ||
+            receipt.receiptType ||
+            receipt.Type ||
+            receipt.type ||
+            p.state ||
+            p.State ||
+            i.State ||
+            i.state ||
+            "",
+        ).toLowerCase(),
+        status =
+          rawStatus.includes("read") || rawStatus.includes("played")
+            ? "read"
+            : rawStatus.includes("deliver")
+              ? "delivered"
+              : "",
+        rawIds =
+          receipt.MessageIDs ||
+          receipt.MessageIds ||
+          receipt.MessageID ||
+          receipt.MessageId ||
+          receipt.messageIds ||
+          receipt.messageIDs ||
+          receipt.messageId ||
+          receipt.IDs ||
+          receipt.ids ||
+          receipt.ID ||
+          receipt.id ||
+          i.ID ||
+          [],
+        messageIds = (Array.isArray(rawIds) ? rawIds : [rawIds])
+          .map((id) => String(id || ""))
+          .filter(Boolean),
+        receiptChat = String(
+          chat ||
+            receipt.Chat ||
+            receipt.chat ||
+            receipt.JID ||
+            receipt.Jid ||
+            receipt.jid ||
+            "",
+        ),
+        receiptIsGroup = /@g\.us$/i.test(receiptChat) || isGroup,
+        participant = String(
+          receipt.Sender ||
+            receipt.sender ||
+            receipt.Participant ||
+            receipt.participant ||
+            senderJid ||
+            senderAlt ||
+            (!receiptIsGroup ? receiptChat : ""),
+        );
+      if (
+        status &&
+        receiptChat &&
+        messageIds.length &&
+        participant &&
+        !rawStatus.includes("readself")
+      ) {
+        const receiptJid = receiptIsGroup
+          ? receiptChat
+          : await resolveDirectChatJid(c, q.params.id, receiptChat);
+        for (const messageId of messageIds) {
+          const targetMessage = (
+            await c.query(
+              "select from_me from messages where instance_id=$1 and chat_jid=$2 and message_id=$3",
+              [q.params.id, receiptJid, messageId],
+            )
+          ).rows[0];
+          if (targetMessage && !targetMessage.from_me) continue;
+          await c.query(
+            "insert into message_receipts(instance_id,chat_jid,message_id,participant_jid,status) values($1,$2,$3,$4,$5) on conflict(instance_id,chat_jid,message_id,participant_jid) do update set status=case when message_receipts.status='read' or excluded.status='read' then 'read' else 'delivered' end,received_at=greatest(message_receipts.received_at,excluded.received_at)",
+            [q.params.id, receiptJid, messageId, participant, status],
+          );
+          if (receiptIsGroup) {
+            refreshGroups.add(receiptJid);
+            groupMessageUpdates.push({ chatJid: receiptJid, messageId });
+          } else {
+            await c.query(
+              "update messages set status=(select case when bool_or(status='read') then 'read' else 'delivered' end from message_receipts where instance_id=$1 and chat_jid=$2 and message_id=$3) where instance_id=$1 and chat_jid=$2 and message_id=$3 and from_me=true",
+              [q.params.id, receiptJid, messageId],
+            );
+          }
+          notifications.push([
+            "message",
+            { instanceId: q.params.id, chatJid: receiptJid },
+          ]);
+        }
+      }
+    } else if (reactionMessage) {
       const key = reactionMessage.key || reactionMessage.Key || {},
         targetId = String(key.ID || key.Id || key.id || ""),
         targetChat = String(
@@ -2273,11 +2657,7 @@ app.post("/api/webhook/:id/:token", async (q, r, n) => {
           : senderJid || senderAlt || (!groupReaction ? reactionChat : ""),
         emoji = String(reactionMessage.text || reactionMessage.Text || "");
       if (reactionChat && !groupReaction)
-        reactionChat = await resolveDirectChatJid(
-          c,
-          q.params.id,
-          reactionChat,
-        );
+        reactionChat = await resolveDirectChatJid(c, q.params.id, reactionChat);
       if (reactionChat && targetId && reactor) {
         if (!emoji || emoji === "remove")
           await c.query(
@@ -2400,13 +2780,25 @@ app.post("/api/webhook/:id/:token", async (q, r, n) => {
                         : ""),
             ),
             originalName =
+              d.FileName ||
               d.fileName ||
+              d.Filename ||
               d.filename ||
+              m.documentMessage?.FileName ||
               m.documentMessage?.fileName ||
+              m.imageMessage?.FileName ||
               m.imageMessage?.fileName ||
+              m.videoMessage?.FileName ||
               m.videoMessage?.fileName ||
+              m.audioMessage?.FileName ||
               m.audioMessage?.fileName ||
               "media",
+            timestampValue = Number(i.Timestamp || Date.now()),
+            fallbackDate = new Date(
+              timestampValue > 0 && timestampValue < 1e12
+                ? timestampValue * 1000
+                : timestampValue,
+            ),
             metadata = mediaMetadata(
               buf,
               declaredMime,
@@ -2416,7 +2808,10 @@ app.post("/api/webhook/:id/:token", async (q, r, n) => {
                 m.videoMessage?.gifPlayback,
                 m.videoMessage?.GIFPlayback,
                 m.videoMessage?.gif_playback,
-              ].some((value) => value === true || value === 1 || value === "true"),
+              ].some(
+                (value) => value === true || value === 1 || value === "true",
+              ),
+              `${Number.isNaN(fallbackDate.getTime()) ? Date.now() : fallbackDate.toISOString()}_${mid}`,
             ),
             id = crypto.randomUUID(),
             fn = id + ".bin",
@@ -2500,6 +2895,37 @@ app.post("/api/webhook/:id/:token", async (q, r, n) => {
             senderAlt,
           ],
         );
+      if (!fromMe) {
+        await c.query(
+          "delete from message_receipts where instance_id=$1 and chat_jid=$2 and message_id=$3",
+          [q.params.id, chat, mid],
+        );
+      } else if (!old) {
+        const pendingReceipts = await c.query(
+          "select participant_jid,status from message_receipts where instance_id=$1 and chat_jid=$2 and message_id=$3",
+          [q.params.id, chat, mid],
+        );
+        if (pendingReceipts.rowCount) {
+          if (isGroup) {
+            groupMessageUpdates.push({ chatJid: chat, messageId: mid });
+            refreshGroups.add(chat);
+          } else {
+            await c.query(
+              "update messages set status=$4 where instance_id=$1 and chat_jid=$2 and message_id=$3 and from_me=true",
+              [
+                q.params.id,
+                chat,
+                mid,
+                pendingReceipts.rows.some(
+                  (receipt) => receipt.status === "read",
+                )
+                  ? "read"
+                  : "delivered",
+              ],
+            );
+          }
+        }
+      }
       await c.query(
         "insert into chats(instance_id,jid,name,is_group,last_at) values($1,$2,$3,$4,$5) on conflict(instance_id,jid) do update set name=case when excluded.name<> '' then excluded.name else chats.name end,last_at=greatest(chats.last_at,excluded.last_at)",
         [q.params.id, chat, chatName, isGroup, ts],
@@ -2517,6 +2943,23 @@ app.post("/api/webhook/:id/:token", async (q, r, n) => {
           "insert into telegram_outbox(instance_id,chat_jid,message_id) values($1,$2,$3) on conflict(instance_id,chat_jid,message_id) do nothing",
           [q.params.id, chat, mid],
         );
+      if (!fromMe && !old) {
+        const text = txt(m).trim(),
+          mediaKind = String(type || "")
+            .replace(/message/gi, "")
+            .toLowerCase(),
+          preview =
+            text || (mediaId ? `[${mediaKind || "media"}]` : "New message"),
+          senderName = String(i.PushName || i.pushName || "Someone");
+        pushPayload = {
+          title: isGroup ? chatName || "WhatsApp group" : senderName,
+          body: ((isGroup ? `${senderName}: ` : "") + preview).slice(0, 240),
+          tag: mid,
+          chatJid: chat,
+          instanceId: q.params.id,
+        };
+      }
+      if (fromMe && isGroup) refreshGroups.add(chat);
       notifications.push([
         "message",
         { instanceId: q.params.id, chatJid: chat },
@@ -2524,6 +2967,19 @@ app.post("/api/webhook/:id/:token", async (q, r, n) => {
     }
     await c.query("commit");
     for (const [type, data] of notifications) emit(type, data);
+    for (const update of groupMessageUpdates)
+      await updateGroupMessageStatus(
+        q.params.id,
+        update.chatJid,
+        update.messageId,
+      ).catch(() => {});
+    for (const groupJid of refreshGroups)
+      refreshGroupRoster(q.params.id, groupJid)
+        .then(() =>
+          emit("message", { instanceId: q.params.id, chatJid: groupJid }),
+        )
+        .catch(() => {});
+    if (pushPayload) sendPushNotification(pushPayload).catch(() => {});
     r.sendStatus(200);
   } catch (e) {
     await c.query("rollback").catch(() => {});
@@ -2607,7 +3063,7 @@ setInterval(
   () =>
     pool
       .query(
-        "delete from events where at < now() - interval '90 days'; delete from transfer_tokens where expires_at < now(); delete from sessions where expires_at < now() or last_seen < now() - interval '30 minutes'",
+        "delete from events where at < now() - interval '90 days'; delete from transfer_tokens where expires_at < now(); delete from sessions where expires_at < now(); delete from message_receipts where received_at < now() - interval '90 days'",
       )
       .catch(() => {}),
   3600000,
@@ -2617,7 +3073,11 @@ app.use(
     index: "index.html",
     maxAge: "1h",
     setHeaders: (res, file) => {
-      if (path.basename(file) === "index.html")
+      if (
+        ["index.html", "service-worker.js", "manifest.webmanifest"].includes(
+          path.basename(file),
+        )
+      )
         res.setHeader("Cache-Control", "no-cache");
     },
   }),
