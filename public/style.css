@@ -576,6 +576,30 @@ body {
   background-image: radial-gradient(#c9c3b955 0.7px, transparent 0.7px);
   background-size: 16px 16px;
 }
+.message-date-sticky,
+.message-date-separator {
+  align-self: center;
+  padding: 5px 12px;
+  border: 1px solid #dce4e5;
+  border-radius: 14px;
+  color: #526167;
+  background: #ffffffdc;
+  box-shadow: 0 1px 3px #00000012;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.2;
+  pointer-events: none;
+}
+.message-date-sticky {
+  position: sticky;
+  top: 8px;
+  z-index: 6;
+  margin-bottom: -34px;
+  backdrop-filter: blur(8px);
+}
+.message-date-separator {
+  margin: 8px 0;
+}
 .bubble {
   position: relative;
   max-width: min(76%, 620px);
@@ -835,6 +859,15 @@ body {
 .message-context-menu [role="menuitem"]:hover,
 .message-context-menu [role="menuitem"]:focus-visible {
   background: #eff4f3;
+}
+.message-context-date {
+  margin-top: 5px;
+  padding: 8px 10px 3px;
+  border-top: 1px solid #e9eeee;
+  color: #718087;
+  font-size: 11px;
+  line-height: 1.35;
+  white-space: nowrap;
 }
 .quick-reactions {
   display: flex;
@@ -1466,6 +1499,17 @@ body {
 :root[data-theme="dark"] .messages {
   background-color: #17211f;
   background-image: radial-gradient(#d6e5df13 0.7px, transparent 0.7px);
+}
+:root[data-theme="dark"] .message-date-sticky,
+:root[data-theme="dark"] .message-date-separator {
+  border-color: #3b4b47;
+  color: #d6e5e0;
+  background: #263532e8;
+  box-shadow: 0 1px 4px #00000055;
+}
+:root[data-theme="dark"] .message-context-date {
+  border-color: #3b4b47;
+  color: #a4b3af;
 }
 :root[data-theme="dark"] .bubble {
   background: #25312f;

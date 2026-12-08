@@ -1168,15 +1168,78 @@ async function markChatRead(jid, instanceId) {
     });
   } catch {}
 }
+function messageDayKey(date) {
+  if (!(date instanceof Date) || !Number.isFinite(date.getTime())) return "";
+  return [date.getFullYear(), date.getMonth(), date.getDate()].join("-");
+}
+function messageDayLabel(date) {
+  if (!(date instanceof Date) || !Number.isFinite(date.getTime()))
+    return "Date unavailable";
+  const today = new Date(),
+    yesterday = new Date(today);
+  yesterday.setDate(today.getDate() - 1);
+  if (messageDayKey(date) === messageDayKey(today)) return "Today";
+  if (messageDayKey(date) === messageDayKey(yesterday)) return "Yesterday";
+  return new Intl.DateTimeFormat("en-US", {
+    month: "short",
+    day: "numeric",
+    year: "numeric",
+  }).format(date);
+}
+function fullMessageDate(timestamp) {
+  const date = new Date(timestamp);
+  if (!Number.isFinite(date.getTime())) return "Date unavailable";
+  return (
+    new Intl.DateTimeFormat("en-US", {
+      month: "long",
+      day: "numeric",
+      year: "numeric",
+    }).format(date) +
+    " at " +
+    date.toLocaleTimeString("en-US", {
+      hour: "2-digit",
+      minute: "2-digit",
+    })
+  );
+}
+function updateStickyMessageDate(box, sticky) {
+  const threshold = box.getBoundingClientRect().top + sticky.offsetHeight + 16,
+    visibleMessage = Array.from(box.querySelectorAll(".bubble")).find(
+      (bubble) => bubble.getBoundingClientRect().bottom > threshold,
+    );
+  if (!visibleMessage) {
+    sticky.classList.add("hidden");
+    return;
+  }
+  sticky.textContent = visibleMessage.dataset.dayLabel || "Date unavailable";
+  sticky.classList.remove("hidden");
+}
 function renderMessages() {
   closeEmojiPicker();
   closeMessageMenus();
   const box = $("#messages");
   box.replaceChildren();
+  const stickyDate = document.createElement("div");
+  stickyDate.className = "message-date-sticky hidden";
+  stickyDate.setAttribute("role", "status");
+  stickyDate.setAttribute("aria-live", "polite");
+  box.append(stickyDate);
+  let previousDay = "";
   state.messages.forEach((m) => {
     const b = document.createElement("div");
     b.className =
       "bubble" + (m.fromMe ? " mine" : "") + (m.deleted ? " deleted" : "");
+    b.dataset.messageId = m.messageId || "";
+    const messageDate = new Date(m.time),
+      dayKey = messageDayKey(messageDate);
+    b.dataset.dayLabel = messageDayLabel(messageDate);
+    if (dayKey && dayKey !== previousDay) {
+      const separator = document.createElement("div");
+      separator.className = "message-date-separator";
+      separator.textContent = b.dataset.dayLabel;
+      box.append(separator);
+      previousDay = dayKey;
+    }
     b.tabIndex = 0;
     b.setAttribute("aria-haspopup", "menu");
     if (!m.fromMe && m.sender) {
@@ -1237,10 +1300,10 @@ function renderMessages() {
       quote.append(sender, preview);
       if (original)
         quote.addEventListener("click", () => {
-          const index = state.messages.findIndex(
-            (item) => item.messageId === m.quoted.messageId,
+          const target = Array.from(box.querySelectorAll(".bubble")).find(
+            (bubble) => bubble.dataset.messageId === m.quoted.messageId,
           );
-          box.children[index]?.scrollIntoView({
+          target?.scrollIntoView({
             behavior: "smooth",
             block: "center",
           });
@@ -1399,11 +1462,11 @@ function renderMessages() {
     btn.addEventListener("click", () => openForward(m.id));
     f.append(btn);
     b.append(f);
+    const menu = document.createElement("div");
+    menu.className = "message-context-menu hidden";
+    menu.setAttribute("role", "menu");
     if (!m.deleted) {
-      const menu = document.createElement("div"),
-        quick = document.createElement("div");
-      menu.className = "message-context-menu hidden";
-      menu.setAttribute("role", "menu");
+      const quick = document.createElement("div");
       quick.className = "quick-reactions";
       ["👍", "❤️", "😂", "😮", "😢", "🙏"].forEach((emoji) => {
         const reaction = document.createElement("button");
@@ -1446,28 +1509,34 @@ function renderMessages() {
         });
         menu.append(remove);
       }
-      b.append(menu);
-      b.addEventListener("contextmenu", (event) => {
+    }
+    const dateFooter = document.createElement("div");
+    dateFooter.className = "message-context-date";
+    dateFooter.textContent = fullMessageDate(m.time);
+    menu.append(dateFooter);
+    b.append(menu);
+    b.addEventListener("contextmenu", (event) => {
+      event.preventDefault();
+      closeEmojiPicker();
+      closeMessageMenus();
+      menu.classList.remove("hidden");
+    });
+    b.addEventListener("keydown", (event) => {
+      if (
+        event.key === "ContextMenu" ||
+        (event.key === "F10" && event.shiftKey)
+      ) {
         event.preventDefault();
-        closeEmojiPicker();
         closeMessageMenus();
         menu.classList.remove("hidden");
-      });
-      b.addEventListener("keydown", (event) => {
-        if (
-          event.key === "ContextMenu" ||
-          (event.key === "F10" && event.shiftKey)
-        ) {
-          event.preventDefault();
-          closeMessageMenus();
-          menu.classList.remove("hidden");
-          menu.querySelector('[role="menuitem"]')?.focus();
-        }
-      });
-    }
+        menu.querySelector('[role="menuitem"]')?.focus();
+      }
+    });
     box.append(b);
   });
+  box.onscroll = () => updateStickyMessageDate(box, stickyDate);
   box.scrollTop = box.scrollHeight;
+  updateStickyMessageDate(box, stickyDate);
 }
 async function sendText(e) {
   e.preventDefault();
