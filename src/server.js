@@ -2449,7 +2449,8 @@ function quotePreview(raw) {
 }
 app.post("/api/webhook/:id/:token", async (q, r, n) => {
   const c = await pool.connect();
-  let fp = "";
+  let fp = "",
+    clientReleased = false;
   const notifications = [];
   const refreshGroups = new Set();
   const groupMessageUpdates = [];
@@ -3005,6 +3006,8 @@ app.post("/api/webhook/:id/:token", async (q, r, n) => {
       ]);
     }
     await c.query("commit");
+    c.release();
+    clientReleased = true;
     for (const [type, data] of notifications) emit(type, data);
     for (const update of groupMessageUpdates)
       await updateGroupMessageStatus(
@@ -3021,11 +3024,11 @@ app.post("/api/webhook/:id/:token", async (q, r, n) => {
     if (pushPayload) sendPushNotification(pushPayload).catch(() => {});
     r.sendStatus(200);
   } catch (e) {
-    await c.query("rollback").catch(() => {});
+    if (!clientReleased) await c.query("rollback").catch(() => {});
     if (fp) await fsp.unlink(fp).catch(() => {});
     n(e);
   } finally {
-    c.release();
+    if (!clientReleased) c.release();
   }
 });
 app.get("/internal/media/:token", async (q, r, n) => {
