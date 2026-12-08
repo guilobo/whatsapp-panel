@@ -622,6 +622,7 @@ async function refreshGroupRoster(instanceId, jid) {
       .filter((participant) => participant.jid);
   if (!participants.length) return;
   const db = await pool.connect();
+  let clientReleased = false;
   try {
     await db.query("begin");
     await db.query(
@@ -648,13 +649,17 @@ async function refreshGroupRoster(instanceId, jid) {
       [instanceId, jid],
     );
     await db.query("commit");
+    db.release();
+    clientReleased = true;
     for (const message of sent.rows)
-      await updateGroupMessageStatus(instanceId, jid, message.message_id);
+      await updateGroupMessageStatus(instanceId, jid, message.message_id).catch(
+        (error) => console.warn("Group message status refresh:", error.message),
+      );
   } catch (error) {
-    await db.query("rollback").catch(() => {});
+    if (!clientReleased) await db.query("rollback").catch(() => {});
     throw error;
   } finally {
-    db.release();
+    if (!clientReleased) db.release();
   }
 }
 async function updateGroupMessageStatus(instanceId, jid, messageId) {
